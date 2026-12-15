@@ -1,5 +1,9 @@
 # 轻剪贴 (TinyClip)
 
+![Version](https://img.shields.io/badge/version-0.1.0-527A59)
+![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4)
+![.NET Framework](https://img.shields.io/badge/.NET_Framework-4.8-512BD4)
+
 轻量、独立的 Windows 悬浮剪贴板。常驻桌面，记录复制过的文本、图片和文件，方便稍后再次粘贴。无需 Quicker，不联网，也不需要安装。
 
 建议 GitHub 仓库名：`tinyclip`。
@@ -81,6 +85,10 @@ src/             C# 源码
 build.ps1        本地编译脚本
 app.manifest     Windows DPI 和权限配置
 ```
+
+## 版本演进
+
+- v0.1.0（2026-10-26）：首个发布版。文本/图片/文件剪贴板历史、预览、置顶收藏、筛选搜索、悬浮面板与托盘控制、快捷键、本地 DPAPI 加密存储。
 
 ## 当前状态
 
