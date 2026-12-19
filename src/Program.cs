@@ -8,7 +8,8 @@ using System.Runtime.Versioning;
 
 [assembly:AssemblyTitle("轻剪贴")]
 [assembly:AssemblyDescription("独立、本地的悬浮剪贴板")]
-[assembly:AssemblyVersion("0.1.0.0")]
+[assembly:AssemblyVersion("0.2.0.0")]
+[assembly:AssemblyFileVersion("0.2.0.0")]
 [assembly:TargetFramework(".NETFramework,Version=v4.8")]
 namespace TinyClip {
   internal static class Program {

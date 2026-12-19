@@ -1,6 +1,6 @@
 # 轻剪贴 (TinyClip)
 
-![Version](https://img.shields.io/badge/version-0.1.0-527A59)
+![Version](https://img.shields.io/badge/version-0.2.0-527A59)
 ![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4)
 ![.NET Framework](https://img.shields.io/badge/.NET_Framework-4.8-512BD4)
 
@@ -89,6 +89,7 @@ app.manifest     Windows DPI 和权限配置
 ## 版本演进
 
 - v0.1.0（2026-10-26）：首个发布版。文本/图片/文件剪贴板历史、预览、置顶收藏、筛选搜索、悬浮面板与托盘控制、快捷键、本地 DPAPI 加密存储。
+- v0.2.0（2026-12-19）：Gitee 加密云同步（仅文本收藏、墓碑删除、双向合并）；同步失败容错——云端文件损坏时留底并自动重建、口令不对单独提示；密文"显示/隐藏"改为明文框切换，修复显示空值问题。
 
 ## 当前状态
 

@@ -10,6 +10,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Controls.Primitives;
 using System.Windows.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32;
 using WF=System.Windows.Forms;
 using Drawing=System.Drawing;
@@ -17,6 +18,7 @@ using Drawing=System.Drawing;
 namespace TinyClip {
   public sealed class MainWindow : Window {
     private readonly Storage storage;private readonly Preferences prefs;internal readonly History History=new History();
+    private readonly CloudSync cloud;private readonly DispatcherTimer cloudTimer=new DispatcherTimer();private bool cloudBusy=false,cloudDirty=false;private string cloudStatus="";
     private readonly uint showMessage;private bool applyingState,anchorAtRight=true,menuActive;private HwndSource source;private IntPtr hwnd;
     private Border outer;private Grid root,expanded;private Button mini,pinButton,pauseButton;private StackPanel list,tabs;
     private TextBox search;private TextBlock footer;private ScrollViewer scroll;private WF.NotifyIcon tray;
@@ -26,7 +28,7 @@ namespace TinyClip {
     private uint lastSequence=0,ownSequence=0;private int readAttempt=0;private bool hotkey=false,listening=false;private string persistError="";
     private static Brush Ink=Brush("#263831"),Muted=Brush("#8C9790"),Accent=Brush("#175A49"),Line=Brush("#E8ECE7"),Soft=Brush("#F1F5F0");
     public MainWindow(Storage value,uint message){
-      storage=value;showMessage=message;prefs=storage.ReadPreferences();Normalize();History.Limit=prefs.Limit;
+      storage=value;showMessage=message;prefs=storage.ReadPreferences();Normalize();History.Limit=prefs.Limit;cloud=new CloudSync(storage.DirectoryPath);
       if(prefs.SaveHistory)try{History.Items.AddRange(storage.ReadHistory());History.Trim();}catch{historyWritable=false;persistError="历史无法解密，本次会话暂不写盘";}
       Title="轻剪贴";WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;AllowsTransparency=true;Background=Brushes.Transparent;
       ShowInTaskbar=false;Topmost=prefs.Pinned;FontFamily=new FontFamily("Microsoft YaHei UI");FontSize=12;UseLayoutRounding=true;SnapsToDevicePixels=true;
@@ -37,8 +39,9 @@ namespace TinyClip {
       saveTimer.Interval=TimeSpan.FromMilliseconds(600);saveTimer.Tick+=(s,e)=>{saveTimer.Stop();Save();};
       searchTimer.Interval=TimeSpan.FromMilliseconds(100);searchTimer.Tick+=(s,e)=>{searchTimer.Stop();RefreshList(false);};
       noticeTimer.Interval=TimeSpan.FromSeconds(2);noticeTimer.Tick+=(s,e)=>{noticeTimer.Stop();UpdateFooter();};
+      cloudTimer.Interval=TimeSpan.FromSeconds(5);cloudTimer.Tick+=(s,e)=>{cloudTimer.Stop();SyncAsync(false);};
       PreviewKeyDown+=(s,e)=>{if(e.Key==Key.Escape){Collapse();e.Handled=true;}else if(e.Key==Key.F&&Keyboard.Modifiers==ModifierKeys.Control){search.Focus();e.Handled=true;}};
-      Loaded+=(s,e)=>{PlaceInitial();loading=false;ApplyState();RefreshList(false);};
+      Loaded+=(s,e)=>{PlaceInitial();loading=false;ApplyState();RefreshList(false);if(cloud.Config.Ready&&cloud.Config.AutoSync)Dispatcher.BeginInvoke(new Action(()=>SyncAsync(false)));};
       SystemEvents.DisplaySettingsChanged+=DisplayChanged;
     }
     internal bool IsMini {get{return prefs.Collapsed;}}
@@ -112,20 +115,35 @@ namespace TinyClip {
       TextBlock stamp=new TextBlock{Text=(clip.Kind=="text"?"文本":clip.Kind=="image"?"图片":"文件")+"  ·  "+(clip.Created.Date==DateTime.Today?clip.Created.ToString("HH:mm"):clip.Created.ToString("MM-dd HH:mm")),Foreground=Muted,FontSize=9,VerticalAlignment=VerticalAlignment.Center};meta.Children.Add(stamp);
        Button pin=Glyph("\uE718",clip.Pinned?"取消置顶":"置顶此条",()=>TogglePinned(clip),20);pin.Foreground=clip.Pinned?Accent:Muted;Grid.SetColumn(pin,1);meta.Children.Add(pin);
        Button favorite=Glyph(clip.Favorite?"\uE735":"\uE734",clip.Favorite?"取消收藏":"收藏",()=>ToggleFavorite(clip),20);favorite.Foreground=clip.Favorite?Accent:Muted;Grid.SetColumn(favorite,2);meta.Children.Add(favorite);
-       Button remove=Glyph("\uE711","删除",()=>{History.Items.Remove(clip);RefreshList(true);QueueSave();},20);Grid.SetColumn(remove,3);meta.Children.Add(remove);
+       Button remove=Glyph("\uE711","删除",()=>RemoveClip(clip),20);Grid.SetColumn(remove,3);meta.Children.Add(remove);
       Button body=Button("",()=>Copy(clip,false));body.HorizontalContentAlignment=HorizontalAlignment.Stretch;body.Padding=new Thickness(0,4,0,0);body.Foreground=Ink;
       if(clip.Kind=="image"){
         try{BitmapImage bitmap=new BitmapImage();using(MemoryStream input=new MemoryStream(clip.Png)){bitmap.BeginInit();bitmap.CacheOption=BitmapCacheOption.OnLoad;bitmap.DecodePixelWidth=260;bitmap.DecodePixelHeight=100;bitmap.StreamSource=input;bitmap.EndInit();bitmap.Freeze();}body.Content=new Image{Source=bitmap,MaxHeight=95,Stretch=Stretch.Uniform,HorizontalAlignment=HorizontalAlignment.Left};}catch{body.Content=new TextBlock{Text="图片无法读取",Foreground=Muted};}
       }else {string text=clip.Summary.Replace("\r","");body.Content=new TextBlock{Text=text.Length>300?text.Substring(0,300)+"…":text,TextWrapping=TextWrapping.Wrap,TextTrimming=TextTrimming.CharacterEllipsis,MaxHeight=64,LineHeight=19,FontSize=12,Foreground=Ink};body.ToolTip=clip.Summary.Length>600?clip.Summary.Substring(0,600)+"…":clip.Summary;}
-       Grid.SetRow(body,1);content.Children.Add(body);ContextMenu menu=new ContextMenu();AddMenu(menu,"复制",()=>Copy(clip,false),false,false);if(clip.Kind=="text"){AddMenu(menu,"编辑",()=>ShowEditText(clip),false,false);AddMenu(menu,"复制纯文本",()=>Copy(clip,true),false,false);AddMenu(menu,"查看全文",()=>ShowDetail(clip),false,false);}AddMenu(menu,clip.Pinned?"取消置顶":"置顶此条",()=>TogglePinned(clip),false,false);AddMenu(menu,clip.Favorite?"取消收藏":"收藏",()=>ToggleFavorite(clip),false,false);AddMenu(menu,"删除",()=>{History.Items.Remove(clip);RefreshList(true);QueueSave();},false,false);TrackMenu(menu);card.ContextMenu=menu;
+       Grid.SetRow(body,1);content.Children.Add(body);ContextMenu menu=new ContextMenu();AddMenu(menu,"复制",()=>Copy(clip,false),false,false);if(clip.Kind=="text"){AddMenu(menu,"编辑",()=>ShowEditText(clip),false,false);AddMenu(menu,"复制纯文本",()=>Copy(clip,true),false,false);AddMenu(menu,"查看全文",()=>ShowDetail(clip),false,false);}AddMenu(menu,clip.Pinned?"取消置顶":"置顶此条",()=>TogglePinned(clip),false,false);AddMenu(menu,clip.Favorite?"取消收藏":"收藏",()=>ToggleFavorite(clip),false,false);AddMenu(menu,"删除",()=>RemoveClip(clip),false,false);TrackMenu(menu);card.ContextMenu=menu;
       return card;
     }
     private void Copy(Clip clip,bool plain){
       try{ClipboardService.Copy(clip,plain);Clip expected=plain&&clip.Kind=="text"?new Clip{Kind="text",Text=clip.Text}:clip;expected.ComputeHash();writeHash=expected.Hash;ownSequence=Native.GetClipboardSequenceNumber();lastSequence=ownSequence;ReportError("已复制");if(prefs.AutoCollapse)Collapse();}
       catch(System.Runtime.InteropServices.ExternalException){ReportError("剪贴板正忙，请再点一次");}catch(Exception ex){ReportError(ex.Message);}
     }
-    private void ToggleFavorite(Clip clip){if(!History.SetFavorite(clip,!clip.Favorite)){ReportError("收藏已达空间或条数上限");return;}RefreshList(true);QueueSave();}
-     private void TogglePinned(Clip clip){History.SetPinned(clip,!clip.Pinned);RefreshList(true);QueueSave();}
+    private void ToggleFavorite(Clip clip){
+      bool want=!clip.Favorite;
+      if(!History.SetFavorite(clip,want)){ReportError("收藏已达空间或条数上限");return;}
+      // 取消收藏 = 对端也删除（记墓碑）；重新收藏 = 撤销墓碑
+      if(cloud.Config.Ready){
+        if(String.IsNullOrEmpty(clip.Hash))clip.ComputeHash();
+        string hash=clip.Hash;
+        if(!String.IsNullOrEmpty(hash)){
+          List<CloudTomb> tombs=cloud.LoadTombs();
+          if(!want){if(!tombs.Any(t=>t.Hash==hash)){tombs.Add(new CloudTomb{Hash=hash,Time=DateTime.UtcNow.ToString("o")});try{cloud.SaveTombs(tombs);}catch{}}}
+          else{tombs.RemoveAll(t=>t.Hash==hash);try{cloud.SaveTombs(tombs);}catch{}}
+        }
+      }
+      if(cloud.Config.Ready)QueueCloud();  // 收藏变更才触发同步
+      RefreshList(true);QueueSave();
+    }
+    private void TogglePinned(Clip clip){History.SetPinned(clip,!clip.Pinned);RefreshList(true);QueueSave();if(cloud.Config.Ready&&clip.Favorite)QueueCloud();}
      private void ShowAddText(){
        Window dialog=new Window{Title="添加记录",Width=420,Height=330,MinWidth=320,MinHeight=240,Owner=this,Topmost=Topmost,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Brushes.White};
        Grid g=new Grid{Margin=new Thickness(14)};g.RowDefinitions.Add(new RowDefinition());g.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
@@ -159,11 +177,143 @@ namespace TinyClip {
     private void DragExpanded(){try{DragMove();Rect area=WorkArea(Left,Top);anchorAtRight=Left+Width/2>area.Left+area.Width/2;RememberAnchor();QueueSave();}catch{}}
     private void DisplayChanged(object sender,EventArgs args){Dispatcher.BeginInvoke(new Action(()=>{ApplyState();QueueSave();}));}
     private void UpdateButtons(){pinButton.Foreground=prefs.Pinned?Accent:Muted;pinButton.ToolTip=prefs.Pinned?"取消置顶":"置顶";pauseButton.Content=prefs.Paused?"\uE768":"\uE769";pauseButton.ToolTip=prefs.Paused?"继续记录":"暂停记录";pauseButton.Foreground=prefs.Paused?Brush("#B68035"):Muted;}
-    private void UpdateFooter(){if(footer==null)return;footer.Text=prefs.Paused?"已暂停":History.Items.Count+" 条";footer.ToolTip=String.IsNullOrEmpty(persistError)?(hotkey?"Ctrl+Alt+V 展开 / 收起":"快捷键未注册，可使用悬浮按钮"):persistError;}
+    // ===== 云同步 =====
+    private void RemoveClip(Clip clip){
+      if(clip==null)return;
+      if(cloud.Config.Ready&&clip.Favorite){
+        List<CloudTomb> tombs=cloud.LoadTombs();
+        string hash=clip.Hash;if(String.IsNullOrEmpty(hash)){clip.ComputeHash();hash=clip.Hash;}
+        if(!String.IsNullOrEmpty(hash)&&!tombs.Any(t=>t.Hash==hash)){tombs.Add(new CloudTomb{Hash=hash,Time=DateTime.UtcNow.ToString("o")});try{cloud.SaveTombs(tombs);}catch{}}
+      }
+      History.Items.Remove(clip);RefreshList(true);QueueSave();if(cloud.Config.Ready&&clip.Favorite)QueueCloud();  // 删除收藏才触发同步
+    }
+    private void ShowCloudConfig(){
+      CloudConfig c=cloud.Config;
+      Window dlg=new Window{Title="云同步设置 · Gitee",Width=460,Height=500,MinWidth=400,Owner=this,Topmost=Topmost,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Brushes.White};
+      ScrollViewer sv=new ScrollViewer{VerticalScrollBarVisibility=ScrollBarVisibility.Auto};dlg.Content=sv;
+      StackPanel sp=new StackPanel{Margin=new Thickness(18)};sv.Content=sp;
+      TextBlock intro=new TextBlock{Text="只需填 3 项：仓库地址、令牌、口令。内容先在本机加密，再传到你自己的 Gitee 私有仓库。",TextWrapping=TextWrapping.Wrap,Foreground=Muted,FontSize=11,Margin=new Thickness(0,0,0,12)};sp.Children.Add(intro);
+      TextBox url=CloudField(sp,"仓库地址（粘贴完整链接，自动识别用户名和仓库名）",String.IsNullOrEmpty(c.RepoUrl)?("https://gitee.com/"+c.Owner+"/"+c.Repo):c.RepoUrl);
+      PasswordBox token=CloudSecretWithToggle(sp,"私人令牌（需 projects 权限）",c.Token);
+      PasswordBox pass=CloudSecretWithToggle(sp,"加密口令（两台机器填同一个，忘了无法恢复）",c.Passphrase);
+      CheckBox auto=new CheckBox{Content="自动同步（启动拉取 + 变更后 5 秒推送）",IsChecked=c.AutoSync,Foreground=Ink,Margin=new Thickness(0,2,0,6)};sp.Children.Add(auto);
+      CheckBox media=new CheckBox{Content="同时同步收藏的图片和文件（默认关闭，仅同步文本）",IsChecked=c.SyncMedia,Foreground=Ink,Margin=new Thickness(0,0,0,10)};sp.Children.Add(media);
+      TextBlock tip=new TextBlock{Text="令牌与口令用本机 DPAPI 加密保存，不明文落盘。删除或取消收藏都会同步到另一端。",TextWrapping=TextWrapping.Wrap,Foreground=Muted,FontSize=10,Margin=new Thickness(0,0,0,12)};sp.Children.Add(tip);
+      // 测试连接按钮：真连一次 Gitee，明确提示结果
+      Button test=Button("测试连接",()=>{
+        CloudConfig n=BuildCloudConfig(url,token,pass,auto,media);
+        if(!n.ParseRepoUrl()){MessageBox.Show(dlg,"仓库地址格式不对，应类似：\nhttps://gitee.com/用户名/仓库名","轻剪贴",MessageBoxButton.OK,MessageBoxImage.Warning);return;}
+        if(!n.Ready){MessageBox.Show(dlg,"令牌和口令都要填写。","轻剪贴",MessageBoxButton.OK,MessageBoxImage.Warning);return;}
+        cloud.SaveConfig(n);
+        string result=cloud.TestConnection();
+        MessageBox.Show(dlg,result,"测试连接",MessageBoxButton.OK,result.StartsWith("失败")?MessageBoxImage.Error:MessageBoxImage.Information);
+      });test.Background=Soft;test.Foreground=Ink;test.Padding=new Thickness(12,7,12,7);test.Margin=new Thickness(0,0,0,8);sp.Children.Add(test);
+      Button save=Button("保存并立即同步",()=>{
+        CloudConfig n=BuildCloudConfig(url,token,pass,auto,media);
+        if(!n.ParseRepoUrl()){MessageBox.Show(dlg,"仓库地址格式不对，应类似：\nhttps://gitee.com/用户名/仓库名","轻剪贴",MessageBoxButton.OK,MessageBoxImage.Warning);return;}
+        if(!n.Ready){MessageBox.Show(dlg,"令牌和口令都要填写。","轻剪贴",MessageBoxButton.OK,MessageBoxImage.Warning);return;}
+        cloud.SaveConfig(n);dlg.DialogResult=true;
+        Dispatcher.BeginInvoke(new Action(()=>SyncAsync(true)));
+      });save.Background=Accent;save.Foreground=Brushes.White;save.Padding=new Thickness(12,7,12,7);sp.Children.Add(save);
+      dlg.ShowDialog();
+    }
+    private CloudConfig BuildCloudConfig(TextBox url,PasswordBox token,PasswordBox pass,CheckBox auto,CheckBox media){
+      CloudConfig n=new CloudConfig{RepoUrl=url.Text.Trim(),Token=token.Password,Passphrase=pass.Password,AutoSync=auto.IsChecked==true,SyncMedia=media.IsChecked==true};
+      n.ParseRepoUrl();return n;
+    }
+    private static TextBox CloudField(StackPanel sp,string label,string value){
+      sp.Children.Add(new TextBlock{Text=label,Foreground=Ink,FontSize=11,Margin=new Thickness(0,0,0,3)});
+      TextBox box=new TextBox{Text=value??"",FontSize=12,Foreground=Ink,BorderBrush=Line,Padding=new Thickness(6,5,6,5),Margin=new Thickness(0,0,0,10)};sp.Children.Add(box);return box;
+    }
+    // 密文输入框：PasswordBox(遮蔽) 与 TextBox(明文) 叠放切换 —— 不用 PasswordChar，重绘可靠、值不丢
+    private static PasswordBox CloudSecretWithToggle(StackPanel sp,string label,string value){
+      sp.Children.Add(new TextBlock{Text=label,Foreground=Ink,FontSize=11,Margin=new Thickness(0,0,0,3)});
+      PasswordBox box=new PasswordBox{Password=value??"",FontSize=12,Foreground=Ink,BorderBrush=Line,Padding=new Thickness(6,5,6,5),Margin=new Thickness(0,0,0,4)};
+      TextBox plain=new TextBox{Text=value??"",FontSize=12,Foreground=Ink,BorderBrush=Line,Padding=new Thickness(6,5,6,5),Visibility=Visibility.Collapsed};
+      plain.TextChanged+=(s,e)=>{box.Password=plain.Text;};  // 明文框编辑实时同步回密文框，保存时取 box.Password 永远是最新的
+      box.PasswordChanged+=(s,e)=>{if(plain.Visibility!=Visibility.Visible)plain.Text=box.Password;};  // 密文框编辑同步到明文框（明文框可见时跳过，防循环）
+      Grid row=new Grid();row.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});row.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+      Grid.SetColumn(box,0);Grid.SetColumn(plain,0);row.Children.Add(box);row.Children.Add(plain);
+      Button eye=new Button{Content="显示",FontSize=10,Foreground=Accent,Background=Brushes.Transparent,BorderThickness=new Thickness(0),Padding=new Thickness(6,4,2,4),VerticalAlignment=VerticalAlignment.Center,Focusable=false,Cursor=Cursors.Hand};
+      bool shown=false;
+      eye.Click+=(s,e)=>{
+        e.Handled=true;
+        shown=!shown;eye.Content=shown?"隐藏":"显示";
+        if(shown){plain.Text=box.Password;box.Visibility=Visibility.Collapsed;plain.Visibility=Visibility.Visible;plain.Focus();}
+        else{box.Password=plain.Text;plain.Visibility=Visibility.Collapsed;box.Visibility=Visibility.Visible;}
+      };
+      Grid.SetColumn(eye,1);row.Children.Add(eye);
+      row.Margin=new Thickness(0,0,0,8);sp.Children.Add(row);return box;
+    }
+    private static PasswordBox CloudSecret(StackPanel sp,string label,string value){
+      sp.Children.Add(new TextBlock{Text=label,Foreground=Ink,FontSize=11,Margin=new Thickness(0,0,0,3)});
+      PasswordBox box=new PasswordBox{Password=value??"",FontSize=12,Foreground=Ink,BorderBrush=Line,Padding=new Thickness(6,5,6,5),Margin=new Thickness(0,0,0,10)};sp.Children.Add(box);return box;
+    }
+    private void SyncAsync(bool manual){
+      if(cloudBusy||!cloud.Config.Ready)return;cloudBusy=true;cloudStatus="同步中";UpdateFooter();
+      bool media=cloud.Config.SyncMedia;
+      Task.Run(()=>{
+        string err=null;int added=0,pushed=0;
+        try{
+          CloudPayload remote=cloud.Pull();
+          List<CloudTomb> tombs=CloudSync.MergeTombs(cloud.LoadTombs(),remote.Tombs);
+          Func<Clip,bool> inScope=c=>c.Favorite&&(media||c.Kind=="text");
+          List<CloudItem> localFav=History.Items.Where(inScope).Select(ToCloudItem).ToList();
+          HashSet<string> tombSet=new HashSet<string>(tombs.Select(t=>t.Hash),StringComparer.Ordinal);
+          Dictionary<string,CloudItem> merged=new Dictionary<string,CloudItem>(StringComparer.Ordinal);
+          foreach(CloudItem it in remote.Items){
+            if(it==null||String.IsNullOrEmpty(it.Hash)||tombSet.Contains(it.Hash))continue;
+            if(!media&&it.EffectiveKind!="text")continue;  // 只同步文本时忽略云端图片/文件
+            if(!merged.ContainsKey(it.Hash))merged[it.Hash]=it;
+          }
+          foreach(CloudItem it in localFav){if(String.IsNullOrEmpty(it.Hash)||tombSet.Contains(it.Hash))continue;merged[it.Hash]=it;}
+          CloudPayload outPayload=new CloudPayload{Items=merged.Values.ToList(),Tombs=tombs,Device=Environment.MachineName};
+          cloud.Push(outPayload);pushed=outPayload.Items.Count;
+          cloud.SaveTombs(tombs);
+          Dispatcher.BeginInvoke(new Action(()=>{
+            HashSet<string> ids=new HashSet<string>(merged.Keys,StringComparer.Ordinal);
+            // 墓碑命中或云端已无此条的本地收藏 → 删除（实现取消收藏/删除对端同步）
+            foreach(Clip clip in History.Items.Where(inScope).ToList()){
+              if(String.IsNullOrEmpty(clip.Hash))clip.ComputeHash();
+              if(!ids.Contains(clip.Hash)){History.Items.Remove(clip);continue;}
+              CloudItem ci;if(merged.TryGetValue(clip.Hash,out ci)){
+                clip.Pinned=ci.Pinned;
+                if(ci.EffectiveKind=="text"&&!String.IsNullOrEmpty(ci.Text)&&ci.Text!=clip.Text){clip.Text=ci.Text;clip.Html=ci.Html;clip.Rtf=ci.Rtf;}
+              }
+            }
+            foreach(CloudItem ci in outPayload.Items){
+              if(History.Items.Any(c=>c.Hash==ci.Hash))continue;
+              Clip clip=new Clip{Id=String.IsNullOrEmpty(ci.Id)?Guid.NewGuid().ToString("N"):ci.Id,Kind=ci.EffectiveKind,Text=ci.Text,Html=ci.Html,Rtf=ci.Rtf,Files=ci.Files,ImageData=ci.ImageData,Pinned=ci.Pinned,Favorite=true,Created=ParseCreated(ci.Created)};
+              clip.ComputeHash();if(History.Add(clip)!=null)added++;
+            }
+            History.Trim();RefreshList(false);SaveNoPush();cloudStatus="已同步 "+DateTime.Now.ToString("HH:mm");cloudDirty=false;UpdateFooter();
+            string msg=added>0?("同步完成 · 新增 "+added+" 条"):("同步完成 · 云端 "+pushed+" 条收藏");
+            if(manual)MessageBox.Show(this,msg,"云同步",MessageBoxButton.OK,MessageBoxImage.Information);
+            else if(tray!=null){tray.ShowBalloonTip(2000,"轻剪贴 · 云同步",msg,System.Windows.Forms.ToolTipIcon.Info);}
+          }));
+        }catch(Exception ex){err=ex.Message;
+          Dispatcher.BeginInvoke(new Action(()=>{cloudStatus="失败";UpdateFooter();
+            string msg="同步失败："+(err.Length>60?err.Substring(0,60):err);
+            if(manual)MessageBox.Show(this,msg,"云同步",MessageBoxButton.OK,MessageBoxImage.Error);
+            else if(tray!=null)tray.ShowBalloonTip(2000,"轻剪贴 · 云同步失败",msg,System.Windows.Forms.ToolTipIcon.Warning);
+          }));
+        }finally{cloudBusy=false;}
+      });
+    }
+    private void SaveNoPush(){try{storage.SavePreferences(prefs);if(prefs.SaveHistory&&historyWritable)storage.SaveHistory(History.Items);}catch{persistError="本次历史尚未保存，请检查目录权限";}}
+    private static CloudItem ToCloudItem(Clip c){
+      if(String.IsNullOrEmpty(c.Hash))c.ComputeHash();
+      return new CloudItem{Id=c.Id,Hash=c.Hash,Kind=c.Kind,Text=c.Text,Html=c.Html,Rtf=c.Rtf,Files=c.Files,ImageData=c.ImageData,Created=c.Created.ToString("o"),Pinned=c.Pinned};
+    }
+    private static DateTime ParseCreated(string s){DateTime d;return DateTime.TryParse(s,out d)?d:DateTime.Now;}
+    private void UpdateFooter(){if(footer==null)return;string c=cloud.Config.Ready?(cloudBusy?" · 同步中":String.IsNullOrEmpty(cloudStatus)?" · 云待命":" · 云"+cloudStatus):"";footer.Text=(prefs.Paused?"已暂停":History.Items.Count+" 条")+c;footer.ToolTip=String.IsNullOrEmpty(persistError)?(cloud.Config.Ready?"Gitee: "+cloud.Describe():(hotkey?"Ctrl+Alt+V 展开 / 收起":"快捷键未注册，可使用悬浮按钮")):persistError;}
     internal void ReportError(string message){if(footer!=null){footer.Text=message;footer.ToolTip=message;noticeTimer.Stop();noticeTimer.Start();}if(tray!=null)tray.Text="轻剪贴 · "+(message.Length>45?message.Substring(0,45):message);}
     private void QueueSave(){saveTimer.Stop();saveTimer.Start();}
     private void Save(){try{storage.SavePreferences(prefs);if(prefs.SaveHistory&&historyWritable)storage.SaveHistory(History.Items);}catch{persistError="本次历史尚未保存，请检查目录权限";ReportError("历史未保存");}}
-    private static MenuItem AddMenu(ContextMenu menu,string title,Action action,bool checkable,bool selected){MenuItem item=new MenuItem{Header=title,IsCheckable=checkable,IsChecked=selected};item.Click+=(s,e)=>{if(action!=null)action();};menu.Items.Add(item);return item;}
+    private void QueueCloud(){cloudDirty=true;cloudTimer.Stop();cloudTimer.Start();}
+    private static MenuItem AddMenu(ContextMenu menu,string title,Action action,bool checkable,bool selected){MenuItem item=MakeMenuItem(title,action,checkable,selected);menu.Items.Add(item);return item;}
+    private static MenuItem AddSubMenu(MenuItem parent,string title,Action action,bool checkable,bool selected){MenuItem item=MakeMenuItem(title,action,checkable,selected);parent.Items.Add(item);return item;}
+    private static MenuItem MakeMenuItem(string title,Action action,bool checkable,bool selected){MenuItem item=new MenuItem{Header=title,IsCheckable=checkable,IsChecked=selected};item.Click+=(s,e)=>{if(action!=null)action();};return item;}
     private void ShowMenu(FrameworkElement target){
       ContextMenu menu=new ContextMenu();AddMenu(menu,prefs.Paused?"继续记录":"暂停记录",()=>{prefs.Paused=!prefs.Paused;UpdateButtons();UpdateFooter();QueueSave();},false,false);
       AddMenu(menu,"置顶",()=>{prefs.Pinned=!prefs.Pinned;Topmost=prefs.Pinned;UpdateButtons();QueueSave();},true,prefs.Pinned);
@@ -172,9 +322,14 @@ namespace TinyClip {
       MenuItem limits=new MenuItem{Header="历史条数"};foreach(int n in new[]{50,100,200}){int count=n;MenuItem item=new MenuItem{Header=n.ToString(),IsCheckable=true,IsChecked=prefs.Limit==n};item.Click+=(s,e)=>{prefs.Limit=count;History.Limit=count;History.Trim();RefreshList(true);QueueSave();};limits.Items.Add(item);}menu.Items.Add(limits);
       AddMenu(menu,"保存本地历史",()=>{bool next=!prefs.SaveHistory;if(!next&&MessageBox.Show(this,"关闭后将删除磁盘历史，仅保留本次会话。","轻剪贴",MessageBoxButton.OKCancel,MessageBoxImage.Question)!=MessageBoxResult.OK)return;prefs.SaveHistory=next;try{if(!next)storage.ForgetHistory();else historyWritable=true;storage.SavePreferences(prefs);if(next)Save();}catch{ReportError("设置未保存");}},true,prefs.SaveHistory);
       AddMenu(menu,"开机启动",ToggleStartup,true,StartupEnabled());menu.Items.Add(new Separator());
+      MenuItem cloudMenu=new MenuItem{Header="云同步"};
+      AddSubMenu(cloudMenu,"配置…（Gitee）",ShowCloudConfig,false,false);
+      AddSubMenu(cloudMenu,"立即同步",()=>SyncAsync(true),false,false);
+      AddSubMenu(cloudMenu,"自动同步",()=>{CloudConfig c=cloud.Config;c.AutoSync=!c.AutoSync;cloud.SaveConfig(c);if(c.AutoSync)QueueCloud();},true,cloud.Config.AutoSync);
+      menu.Items.Add(cloudMenu);
       AddMenu(menu,"清空未收藏",ClearRegular,false,false);AddMenu(menu,"清空全部",ClearAll,false,false);
       if(!historyWritable)AddMenu(menu,"重置无法读取的历史",()=>{if(MessageBox.Show(this,"重置磁盘历史并保存当前会话？","轻剪贴",MessageBoxButton.OKCancel)!=MessageBoxResult.OK)return;try{storage.ForgetHistory();historyWritable=true;persistError="";Save();}catch{ReportError("无法重置历史");}},false,false);
-      AddMenu(menu,"关于",()=>MessageBox.Show(this,"轻剪贴 0.1.0\nCtrl+Alt+V 展开 / 收起\n点击记录复制，右键更多操作\n本地存储，不联网","轻剪贴"),false,false);menu.Items.Add(new Separator());AddMenu(menu,"退出",Exit,false,false);
+      AddMenu(menu,"关于",()=>MessageBox.Show(this,"轻剪贴 0.2.0\nCtrl+Alt+V 展开 / 收起\n点击记录复制，右键更多操作\n文本收藏可加密同步至 Gitee","轻剪贴"),false,false);menu.Items.Add(new Separator());AddMenu(menu,"退出",Exit,false,false);
       TrackMenu(menu);menu.PlacementTarget=target;menu.Placement=PlacementMode.Bottom;menu.IsOpen=true;
     }
     private void TrackMenu(ContextMenu menu){menu.Opened+=(s,e)=>menuActive=true;menu.Closed+=(s,e)=>menuActive=false;}
@@ -188,6 +343,6 @@ namespace TinyClip {
     }
     internal void Exit(){closing=true;Close();}
     protected override void OnClosing(System.ComponentModel.CancelEventArgs args){if(!closing){args.Cancel=true;Collapse();}base.OnClosing(args);}
-    private void Cleanup(object sender,EventArgs args){SystemEvents.DisplaySettingsChanged-=DisplayChanged;captureTimer.Stop();searchTimer.Stop();noticeTimer.Stop();saveTimer.Stop();Save();if(listening)Native.RemoveClipboardFormatListener(hwnd);if(hotkey)Native.UnregisterHotKey(hwnd,1);if(source!=null)source.RemoveHook(Hook);if(tray!=null){tray.Visible=false;tray.Dispose();}}
+    private void Cleanup(object sender,EventArgs args){SystemEvents.DisplaySettingsChanged-=DisplayChanged;captureTimer.Stop();searchTimer.Stop();noticeTimer.Stop();saveTimer.Stop();cloudTimer.Stop();Save();if(cloud.Config.Ready&&cloud.Config.AutoSync&&cloudDirty)SyncAsync(false);if(listening)Native.RemoveClipboardFormatListener(hwnd);if(hotkey)Native.UnregisterHotKey(hwnd,1);if(source!=null)source.RemoveHook(Hook);if(tray!=null){tray.Visible=false;tray.Dispose();}}
   }
 }
